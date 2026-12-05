@@ -190,4 +190,109 @@ fn c(hex: u32) -> Hsla {
 /// Whether the launcher is pinned dark (`Some(true)`) or light, or follows the system (`None`):
 /// `HORIZON_LAUNCHER_APPEARANCE=light` or `dark` (for screenshots and tests), else the player's
 /// choice in Settings.
-pub fn pinned_dark(choice: Appearance) -> Option
+pub fn pinned_dark(choice: Appearance) -> Option<bool> {
+    match std::env::var("HORIZON_LAUNCHER_APPEARANCE").as_deref() {
+        Ok("light") => Some(false),
+        Ok("dark") => Some(true),
+        _ => match choice {
+            Appearance::Dark => Some(true),
+            Appearance::Light => Some(false),
+            Appearance::System => None,
+        },
+    }
+}
+
+impl Theme {
+    /// The pinned look (`pinned_dark`: dark unless the player picked another), the system's when
+    /// they asked to follow it, then repainted in the player's two colours (default: green on
+    /// gray).
+    pub fn for_appearance(choice: Appearance, accent: Accent, system: WindowAppearance) -> Self {
+        let system_dark = !matches!(
+            system,
+            WindowAppearance::Light | WindowAppearance::VibrantLight
+        );
+        let dark = pinned_dark(choice).unwrap_or(system_dark);
+        let night = if dark { night::NIGHT } else { night::DAWN };
+        let mut palette = accent.apply(night.blocks());
+        apply_custom(&mut palette, custom_colors());
+        Self::from(palette, night)
+    }
+
+    fn from(p: tokens::Blocks, night: Night) -> Self {
+        Self {
+            page: c(p.page),
+            plate_soft: c(p.raised),
+            plate: c(p.button),
+            surface: c(p.panel),
+            rule: c(p.rule),
+            ink: c(p.ink),
+            ink_soft: c(p.ink_soft),
+            muted: c(p.muted),
+            accent: c(p.accent),
+            on_accent: c(p.on_face),
+            danger: c(p.danger),
+            success: c(p.success),
+            warn: c(p.warn),
+            side: c(p.side),
+            panel: c(p.panel),
+            raised: c(p.raised),
+            button: c(p.button),
+            button_bevel: c(p.button_bevel),
+            well: c(p.well),
+            bevel: c(p.bevel),
+            lip: c(p.lip),
+            outline: c(p.outline),
+            face: c(p.face),
+            face_bevel: c(p.face_bevel),
+            face_lip: c(p.face_lip),
+            on_face: c(p.on_face),
+            night,
+            dark: p.dark,
+        }
+    }
+}
+
+/// How strongly a selected suggestion in a text field is tinted with the accent.
+pub const SELECTION: f32 = 0.22;
+
+#[cfg(test)]
+mod tests {
+    use super::{tokens, SELECTION};
+
+    /// `top` at `alpha` over `under`, as the GPU blends them.
+    fn blend(top: u32, under: u32, alpha: f32) -> u32 {
+        let channel = |shift: u32| {
+            let (a, b) = ((top >> shift & 0xff) as f32, (under >> shift & 0xff) as f32);
+            ((a * alpha + b * (1. - alpha)).round() as u32) << shift
+        };
+        channel(16) | channel(8) | channel(0)
+    }
+
+    /// What the Servers page draws besides text (whose colours horizon-theme's own test holds to
+    /// WCAG AA on every background): the keyboard focus ring, the borders of a focused or refused
+    /// field (WCAG 1.4.11 asks 3:1 for those), and text over a selected suggestion.
+    #[test]
+    fn marks_and_selections_read_clearly() {
+        for p in [tokens::night::DAWN.blocks(), tokens::night::NIGHT.blocks()] {
+            let theme = if p.dark { "dark" } else { "light" };
+            for (name, bg) in [
+                ("page", p.page),
+                ("raised", p.raised),
+                ("button", p.button),
+                ("panel", p.panel),
+                ("well", p.well),
+            ] {
+                let ring = tokens::contrast(p.accent, bg);
+                assert!(ring >= 3.0, "{theme} focus ring on {name}: {ring:.2}");
+                let refused = tokens::contrast(p.danger, bg);
+                assert!(
+                    refused >= 3.0,
+                    "{theme} refused field on {name}: {refused:.2}"
+                );
+            }
+            let selection = blend(p.accent, p.panel, SELECTION);
+            let ratio = tokens::contrast(p.ink, selection);
+            assert!(ratio >= 4.5, "{theme} text on a selection: {ratio:.2}");
+        }
+    }
+}
