@@ -2,10 +2,14 @@
 //! `docs/design-system.md`): the night look (`horizon_theme::night`, a night sky or a dawn with
 //! Horizon's violet) in Bricolage Grotesque, with Geist Mono for paths and codes (all bundled, SIL
 //! Open Font License). Screens not rebuilt yet draw the Blocks parts in the night's colours.
+//!
+//! Mineunx in Rust: the player picks an accent and a background colour (default: green on gray),
+//! and every other colour is derived from those two.
 use gpui::{rgb, Hsla, WindowAppearance};
 use horizon_launcher::backend::Appearance;
 use horizon_launcher::themes::Accent;
 use horizon_theme as tokens;
+use std::sync::RwLock;
 use std::time::Duration;
 
 pub use tokens::night::{self, Night};
@@ -36,6 +40,110 @@ pub const QUICK: Duration = tokens::QUICK.duration();
 pub const MOVE: Duration = tokens::MOVE.duration();
 pub const ENTER: Duration = tokens::ENTER.duration();
 pub const STAGGER: Duration = tokens::STAGGER;
+
+/// The two colours the player chooses, as 0xRRGGBB.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Custom {
+    pub accent: u32,
+    pub background: u32,
+}
+
+/// Green on gray.
+pub const DEFAULT_CUSTOM: Custom = Custom {
+    accent: 0x3ddc84,
+    background: 0x2b2d2f,
+};
+
+static CUSTOM: RwLock<Option<Custom>> = RwLock::new(None);
+
+/// The colours in use: the player's, or green on gray.
+pub fn custom_colors() -> Custom {
+    CUSTOM
+        .read()
+        .ok()
+        .and_then(|guard| *guard)
+        .unwrap_or(DEFAULT_CUSTOM)
+}
+
+/// Use these colours from the next time the theme is built.
+pub fn set_custom_colors(colors: Custom) {
+    if let Ok(mut guard) = CUSTOM.write() {
+        *guard = Some(colors);
+    }
+}
+
+/// Go back to green on gray.
+pub fn reset_custom_colors() {
+    if let Ok(mut guard) = CUSTOM.write() {
+        *guard = None;
+    }
+}
+
+/// `RRGGBB` or `#RRGGBB` to 0xRRGGBB.
+pub fn parse_hex(text: &str) -> Option<u32> {
+    let digits = text.trim().trim_start_matches('#');
+    if digits.len() != 6 {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// `a` towards `b` by `t` (0 to 1).
+fn mix(a: u32, b: u32, t: f32) -> u32 {
+    let channel = |shift: u32| {
+        let (x, y) = ((a >> shift & 0xff) as f32, (b >> shift & 0xff) as f32);
+        ((x * (1. - t) + y * t).round() as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+fn luminance(hex: u32) -> f32 {
+    let channel = |shift: u32| {
+        let v = (hex >> shift & 0xff) as f32 / 255.;
+        if v <= 0.03928 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// White or near-black, whichever reads better on `on`.
+fn readable(on: u32) -> u32 {
+    if luminance(on) > 0.18 {
+        0x101214
+    } else {
+        0xffffff
+    }
+}
+
+/// Repaint the palette from the player's two colours.
+fn apply_custom(p: &mut tokens::Blocks, colors: Custom) {
+    let bg = colors.background;
+    let ink = readable(bg);
+    let shade = if ink == 0xffffff { 0x000000 } else { 0xffffff };
+    p.page = bg;
+    p.side = mix(bg, ink, 0.03);
+    p.panel = mix(bg, ink, 0.06);
+    p.raised = mix(bg, ink, 0.10);
+    p.button = mix(bg, ink, 0.14);
+    p.button_bevel = mix(bg, ink, 0.24);
+    p.well = mix(bg, shade, 0.25);
+    p.rule = mix(bg, ink, 0.18);
+    p.bevel = mix(bg, ink, 0.16);
+    p.lip = mix(bg, shade, 0.35);
+    p.outline = mix(bg, ink, 0.30);
+    p.ink = ink;
+    p.ink_soft = mix(ink, bg, 0.25);
+    p.muted = mix(ink, bg, 0.45);
+    p.accent = colors.accent;
+    p.face = colors.accent;
+    p.face_bevel = mix(colors.accent, 0xffffff, 0.25);
+    p.face_lip = mix(colors.accent, 0x000000, 0.35);
+    p.on_face = readable(colors.accent);
+    p.dark = ink == 0xffffff;
+}
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -82,106 +190,4 @@ fn c(hex: u32) -> Hsla {
 /// Whether the launcher is pinned dark (`Some(true)`) or light, or follows the system (`None`):
 /// `HORIZON_LAUNCHER_APPEARANCE=light` or `dark` (for screenshots and tests), else the player's
 /// choice in Settings.
-pub fn pinned_dark(choice: Appearance) -> Option<bool> {
-    match std::env::var("HORIZON_LAUNCHER_APPEARANCE").as_deref() {
-        Ok("light") => Some(false),
-        Ok("dark") => Some(true),
-        _ => match choice {
-            Appearance::Dark => Some(true),
-            Appearance::Light => Some(false),
-            Appearance::System => None,
-        },
-    }
-}
-
-impl Theme {
-    /// The pinned look (`pinned_dark`: dark unless the player picked another), the system's when
-    /// they asked to follow it, in the player's accent.
-    pub fn for_appearance(choice: Appearance, accent: Accent, system: WindowAppearance) -> Self {
-        let system_dark = !matches!(
-            system,
-            WindowAppearance::Light | WindowAppearance::VibrantLight
-        );
-        let dark = pinned_dark(choice).unwrap_or(system_dark);
-        let night = if dark { night::NIGHT } else { night::DAWN };
-        Self::from(accent.apply(night.blocks()), night)
-    }
-
-    fn from(p: tokens::Blocks, night: Night) -> Self {
-        Self {
-            page: c(p.page),
-            plate_soft: c(p.raised),
-            plate: c(p.button),
-            surface: c(p.panel),
-            rule: c(p.rule),
-            ink: c(p.ink),
-            ink_soft: c(p.ink_soft),
-            muted: c(p.muted),
-            accent: c(p.accent),
-            on_accent: c(p.on_face),
-            danger: c(p.danger),
-            success: c(p.success),
-            warn: c(p.warn),
-            side: c(p.side),
-            panel: c(p.panel),
-            raised: c(p.raised),
-            button: c(p.button),
-            button_bevel: c(p.button_bevel),
-            well: c(p.well),
-            bevel: c(p.bevel),
-            lip: c(p.lip),
-            outline: c(p.outline),
-            face: c(p.face),
-            face_bevel: c(p.face_bevel),
-            face_lip: c(p.face_lip),
-            on_face: c(p.on_face),
-            night,
-            dark: p.dark,
-        }
-    }
-}
-
-/// How strongly a selected suggestion in a text field is tinted with the accent.
-pub const SELECTION: f32 = 0.22;
-
-#[cfg(test)]
-mod tests {
-    use super::{tokens, SELECTION};
-
-    /// `top` at `alpha` over `under`, as the GPU blends them.
-    fn blend(top: u32, under: u32, alpha: f32) -> u32 {
-        let channel = |shift: u32| {
-            let (a, b) = ((top >> shift & 0xff) as f32, (under >> shift & 0xff) as f32);
-            ((a * alpha + b * (1. - alpha)).round() as u32) << shift
-        };
-        channel(16) | channel(8) | channel(0)
-    }
-
-    /// What the Servers page draws besides text (whose colours horizon-theme's own test holds to
-    /// WCAG AA on every background): the keyboard focus ring, the borders of a focused or refused
-    /// field (WCAG 1.4.11 asks 3:1 for those), and text over a selected suggestion.
-    #[test]
-    fn marks_and_selections_read_clearly() {
-        for p in [tokens::night::DAWN.blocks(), tokens::night::NIGHT.blocks()] {
-            let theme = if p.dark { "dark" } else { "light" };
-            for (name, bg) in [
-                ("page", p.page),
-                ("raised", p.raised),
-                ("button", p.button),
-                ("panel", p.panel),
-                ("well", p.well),
-            ] {
-                let ring = tokens::contrast(p.accent, bg);
-                assert!(ring >= 3.0, "{theme} focus ring on {name}: {ring:.2}");
-                let refused = tokens::contrast(p.danger, bg);
-                assert!(
-                    refused >= 3.0,
-                    "{theme} refused field on {name}: {refused:.2}"
-                );
-            }
-            let selection = blend(p.accent, p.panel, SELECTION);
-            let ratio = tokens::contrast(p.ink, selection);
-            assert!(ratio >= 4.5, "{theme} text on a selection: {ratio:.2}");
-        }
-    }
-}
+pub fn pinned_dark(choice: Appearance) -> Option
